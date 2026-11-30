@@ -79,6 +79,17 @@ async function proxyBlog(request, env, url, ctx) {
   }
 
   const path = url.pathname;
+
+  // Admin and login: send people to WordPress's own address instead of
+  // proxying them. Every proxied click reaches Hostinger from this Worker's
+  // shared address, which is what triggers its 429 rate limit; the dashboard
+  // makes far too many requests to cache. (Needs the dual-address block in
+  // WordPress's wp-config.php; set BLOG_ADMIN_DIRECT = "false" to turn off.)
+  const isAdminPage = /^\/blog\/wp-admin(?:\/|$)/i.test(path) && !/\/admin-ajax\.php$/i.test(path) && !BLOG_STATIC_EXT.test(path);
+  if (env.BLOG_ADMIN_DIRECT !== "false" && (isAdminPage || /^\/blog\/wp-login\.php$/i.test(path))) {
+    return Response.redirect(origin.origin + path + url.search, request.method === "GET" || request.method === "HEAD" ? 302 : 307);
+  }
+
   const isGet = request.method === "GET";
   const isStatic = isGet && BLOG_STATIC_EXT.test(path);
   const loggedIn = /wordpress_logged_in|wordpress_sec|wp-postpass|comment_author/i.test(request.headers.get("Cookie") || "");
@@ -123,7 +134,20 @@ async function proxyBlog(request, env, url, ctx) {
   }
 
   if (res && res.status !== 429 && res.status < 500) {
-    const out = new Response(res.body, res);
+    // WordPress also knows its own address; show visitors (and Google) only
+    // the public one, including in links saved inside posts.
+    let out;
+    if (/html|xml|json/i.test(res.headers.get("Content-Type") || "")) {
+      const asJson = (v) => v.replace(/\//g, "\\/");
+      const text = (await res.text()).split(origin.origin).join(url.origin).split(asJson(origin.origin)).join(asJson(url.origin));
+      const h = new Headers(res.headers);
+      h.delete("Content-Length");
+      h.delete("Content-Encoding");
+      h.delete("Transfer-Encoding");
+      out = new Response(text, { status: res.status, statusText: res.statusText, headers: h });
+    } else {
+      out = new Response(res.body, res);
+    }
     const loc = out.headers.get("Location");
     if (loc && loc.startsWith(origin.origin)) out.headers.set("Location", url.origin + loc.slice(origin.origin.length));
     if (cache && res.status === 200 && !out.headers.has("Set-Cookie")) {
